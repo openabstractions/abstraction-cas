@@ -108,8 +108,68 @@ profile (`os.UserConfigDir`: config's user file, asks, rights, download's
 refusals, the Panel's setup records and the gateway's handles) is refused
 when Windows redirects `AppData\Roaming` to a share or a network drive.
 
+**[CAS-L3] A held folder names the same lock.** `ReadLimitAt(ctx,
+parent, name, maxBytes)` and `ChangeLimitAt(ctx, parent, name, maxBytes,
+edit)` are `ReadLimitContext` and `ChangeLimitContext` of `name` in the folder
+the `fileid.Handle` `parent` holds. The lock is `name + ".lock"` in that
+folder, the file a pathname writer of the folder and leaf locks under CAS-L1,
+so pathname writers and held writers exclude each other. `name` passes
+`fileid.SafeName` and is the leaf as the folder holds it; an existing file the
+folder holds under another name answers an error matching
+`fileid.ErrUnsafeName`. A zero handle answers `fileid.ErrNoFile`. Every name
+opens relative to the held handle and follows no link: the lock, the record,
+the staged file (`fileid.CreateExclusive`), the rename and the cleanup. A
+symbolic link, a name-surrogate reparse point or a file with more than one
+name at the lock or the record answers an error matching `fileid.ErrLink`,
+and nothing at that name changes. Compare, edit, size bound, staging, flush
+and replace order are `ChangeLimitContext`'s, the directory flush uses the
+held handle, the caller's deadline bounds the lock wait, and
+`WithCommitCheck` applies unchanged.
+
+A held call refuses a folder or file whose volume, read through its open
+descriptor or handle with `fileid.LocalHandle`, is not local, with CAS-L2's
+reason. It checks the held folder at admission and each lock and record it
+opens, before any effect on it. On Linux and macOS the held folder passes
+`privatedir.CheckHeldParent`.
+
+On POSIX a held write or removal opens nothing through a link, follows no
+link and changes no link's target. Immediately before its final `renameat`
+or `unlinkat` it compares the entry, read with `AT_SYMLINK_NOFOLLOW` relative
+to the held folder, with the file it compared, and returns `ErrMoved` on a
+difference. The interval between that comparison and the final call is open
+only to the same account. On Windows removal acts on the compared handle and
+replacement renames the staged handle into the held folder. An absent record
+is created with `renameat2(RENAME_NOREPLACE)` on Linux and
+`renameatx_np(RENAME_EXCL)` on macOS, and Linux replaces a present record with
+`RENAME_EXCHANGE`, exchanging back with `ErrMoved` when the displaced entry is
+not the compared one; a file system that refuses a flag gets the comparison
+and a plain rename, with one log line.
+
+On POSIX a held call refuses an existing lock or record whose owner is
+neither this process's effective user nor root, with an error matching
+`errors.ErrUnsupported`. In a held folder that group or others may write, an
+absent record is created with an exclusive rename. A lock is created with
+`O_CREAT|O_EXCL|O_NOFOLLOW` before an existing one is opened.
+
+On Windows a held call replaces an existing record only in a folder whose
+owner and DACL let no account other than the caller's, SYSTEM or
+Administrators add, remove, rename or rewrite its entries, and refuses an
+existing lock or record owned outside them, with an error matching
+`errors.ErrUnsupported`. In any other held folder it creates an absent record
+without replacing and removes through the opened record. The check is
+`privatedir.CheckOwnNamespace`, applied to the held folder and to every
+existing lock and record.
+
+`TestHeldAndPathWritersShareOneLock` (`go/held_test.go`) runs a pathname
+writer and a held writer of one leaf without losing an update.
+`TestHeldChangeLooksAtTheEntryLast` and `TestHeldRefusesForeignLeaves`
+(`go/held_unix_test.go`) cover the last look, the exclusive create, the
+exchange back, the unshared-parent rule and foreign leaves on Linux and
+macOS. `TestHeldWindowsReplaceNeedsOwnNamespace` (`go/held_windows_test.go`)
+covers the namespace rule and a reparse point at the lock.
+
 ## Conformance
 
-Go meets CAS-L1 and CAS-L2. The Python and C++ writers name the lock from
+Go meets CAS-L1, CAS-L2 and CAS-L3. The Python and C++ writers name the lock from
 the spelling they are given and open a path on a share. Whether they keep a
 writer is an open decision.

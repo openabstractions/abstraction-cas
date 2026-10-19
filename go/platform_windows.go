@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/openabstractions/abstraction-identity/fileid"
+	"github.com/openabstractions/abstraction-identity/go/recordfile"
 	"golang.org/x/sys/windows"
 )
 
@@ -26,6 +27,10 @@ func placementInput(path string) string {
 // come from fileid's physical walk; the native calls receive only leaf names.
 func renameFile(tmp, path string) error {
 	return renameFileChecked(tmp, path, fileid.FileID{}, nil, nil)
+}
+
+func renameFileAtCommit(ctx context.Context, tmp, path string) error {
+	return renameFileChecked(tmp, path, fileid.FileID{}, ctx, nil)
 }
 
 // A checked provider replacement validates the actual rename handle while its
@@ -94,7 +99,13 @@ func renameFileChecked(tmp, path string, admittedParent fileid.FileID, ctx conte
 			return err
 		}
 	}
-	wide, err := windows.UTF16FromString(to.Name())
+	err = renameHeldFile(ctx, handle, target.File(), to.Name(), tmp, path, windows.FILE_RENAME_REPLACE_IF_EXISTS|windows.FILE_RENAME_POSIX_SEMANTICS)
+	renamed = err == nil
+	return err
+}
+
+func renameHeldFile(ctx context.Context, handle windows.Handle, parent *os.File, name, from, to string, flags uint32) error {
+	wide, err := windows.UTF16FromString(name)
 	if err != nil {
 		return err
 	}
@@ -103,8 +114,7 @@ func renameFileChecked(tmp, path string, admittedParent fileid.FileID, ctx conte
 		Root   windows.Handle
 		Length uint32
 		Name   [windows.MAX_LONG_PATH]uint16
-	}{Flags: windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS,
-		Root: windows.Handle(target.File().Fd()), Length: uint32((len(wide) - 1) * 2)}
+	}{Flags: flags, Root: windows.Handle(parent.Fd()), Length: uint32((len(wide) - 1) * 2)}
 	if len(wide) > len(info.Name) {
 		return syscall.EINVAL
 	}
@@ -113,24 +123,20 @@ func renameFileChecked(tmp, path string, admittedParent fileid.FileID, ctx conte
 	// alignment for a one-character destination name.
 	size := uint32(unsafe.Sizeof(info))
 	const fileRenameInformationEx = 65
-	if check != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	var status windows.IO_STATUS_BLOCK
+	if err := checkCommit(ctx); err != nil {
+		return err
 	}
 	err = windows.NtSetInformationFile(handle, &status, (*byte)(unsafe.Pointer(&info)), size, fileRenameInformationEx)
 	if err != nil {
 		// Go's existing fallback for filesystems without POSIX/extended rename.
-		info.Flags = windows.FILE_RENAME_REPLACE_IF_EXISTS
-		if check != nil {
-			if cancelled := ctx.Err(); cancelled != nil {
-				return errors.Join(renameError(tmp, path, err), cancelled)
-			}
+		info.Flags &= windows.FILE_RENAME_REPLACE_IF_EXISTS
+		if refused := checkCommit(ctx); refused != nil {
+			return errors.Join(renameError(from, to, err), refused)
 		}
 		err = windows.NtSetInformationFile(handle, &status, (*byte)(unsafe.Pointer(&info)), size, windows.FileRenameInformation)
 	}
-	renamed = err == nil
-	return renameError(tmp, path, err)
+	return renameError(from, to, err)
 }
 
 type afterRenameError struct{ error }
@@ -180,7 +186,17 @@ var (
 	lockFileEx = kernel32.NewProc("LockFileEx")
 )
 
-func openBoundedRecord(root *os.Root, name string) (*os.File, error) { return root.Open(name) }
+// openRecord opens the record path names inside root, the folder holding
+// it, with delete sharing, so a writer's replace never waits for this read
+// and the read keeps the previous contents. A link at the record's name
+// opens through root, which follows it only inside that folder.
+func openRecord(root *os.Root, path string, _ bool) (*os.File, error) {
+	f, err := recordfile.OpenEntry(path, false)
+	if errors.Is(err, recordfile.ErrLink) {
+		return root.Open(filepath.Base(path))
+	}
+	return f, err
+}
 
 func transient(err error) bool {
 	var committed *afterRenameError
@@ -200,6 +216,12 @@ func flock(f *os.File) error {
 }
 
 func tryFlock(f *os.File) (bool, error) { return tryFlockMode(f, false) }
+
+// lockStillNamed is always true on Windows: this writer opens its lock
+// handle without FILE_SHARE_DELETE, so no process can delete a lock file
+// while this writer has it open, and a lock it holds is the one its path
+// names.
+func lockStillNamed(*os.File, string) (bool, error) { return true, nil }
 
 func tryFlockMode(f *os.File, shared bool) (bool, error) {
 	var ov syscall.Overlapped

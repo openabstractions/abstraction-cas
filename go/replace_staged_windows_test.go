@@ -11,6 +11,7 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/fileid"
+	"golang.org/x/sys/windows"
 )
 
 func replacementStage(t *testing.T, target string, data []byte) (string, fileid.FileID, [32]byte) {
@@ -188,5 +189,77 @@ func TestReplaceStagedChecksCancellationAfterHandleAdmission(t *testing.T) {
 	data, _ := os.ReadFile(target)
 	if string(data) != "old" {
 		t.Fatal("cancelled admitted stage was renamed")
+	}
+}
+
+type cancelAtGuardedFallback struct {
+	context.Context
+	cancel context.CancelFunc
+	armed  bool
+	reads  int
+}
+
+func (c *cancelAtGuardedFallback) Err() error {
+	if c.armed {
+		c.reads++
+		if c.reads == 2 {
+			// The first read followed the primary commit check. The next
+			// read is the fallback's cancellation check after native refusal.
+			c.cancel()
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestGuardedReplaceDoesNotRetryAfterFallbackCancellation(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wide, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old *os.File
+	var stage string
+	originalHook := afterStage
+	t.Cleanup(func() {
+		afterStage = originalHook
+		if old != nil {
+			_ = old.Close()
+		}
+	})
+	afterStage = func(staged string) {
+		stage = staged
+		h, err := windows.CreateFile(wide, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ, nil,
+			windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old = os.NewFile(uintptr(h), target)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	trace := &cancelAtGuardedFallback{Context: ctx, cancel: cancel}
+	checks := 0
+	guarded := WithCommitCheck(trace, func() error {
+		checks++
+		trace.armed = true
+		return nil
+	})
+	err = ChangeLimitContext(guarded, target, 16, func([]byte) ([]byte, error) { return []byte("replacement"), nil })
+	var refusal *commitCheckFailure
+	if !errors.Is(err, context.Canceled) || !transient(err) || !errors.As(err, &refusal) || checks != 1 || trace.reads != 2 {
+		t.Fatalf("wanted terminal cancellation with the primary native refusal, got %v checks=%d reads=%d", err, checks, trace.reads)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	old = nil
+	if data, err := os.ReadFile(target); err != nil || string(data) != "old" {
+		t.Fatalf("cancelled fallback changed the target: %q %v", data, err)
+	}
+	if _, err := os.Stat(stage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled fallback left the owned stage: %v", err)
 	}
 }

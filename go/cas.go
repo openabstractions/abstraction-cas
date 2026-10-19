@@ -15,6 +15,7 @@ import (
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/fileid"
+	"github.com/openabstractions/abstraction-identity/go/recordfile"
 )
 
 var ErrMoved = errors.New("cas: the file changed since it was read")
@@ -77,6 +78,30 @@ func Write(path string, base, data []byte) error {
 	return writeAt(pl, base, data)
 }
 
+// Delete is an edit result. Return nil, Delete from Change or ChangeLimit
+// to remove the current value under its existing CAS lock.
+var Delete = errors.New("cas: delete the current value")
+
+// Remove removes a regular file under the same lock as Write and Change when
+// its presence and bytes equal base. A nil base matches an already absent
+// value. Other writers of the name must use that same lock.
+// A failure after removal can report a directory sync error. Reread the name
+// to determine the observed state before retrying.
+func Remove(path string, base []byte) error {
+	pl, err := beside(path)
+	if err != nil {
+		return err
+	}
+	held, err := lockFileAt(pl)
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+	return removeAt(context.Background(), pl, held, base)
+}
+
+// Change updates the named value under its existing CAS lock. An edit that
+// returns cur unchanged skips the write. Returning nil, Delete removes it.
 func Change(path string, edit func(cur []byte) ([]byte, error)) error {
 	pl, err := beside(path)
 	if err != nil {
@@ -140,7 +165,10 @@ func ReplaceLimit(path string, maxBytes int64, data []byte) error {
 
 // placed names the files one write uses: the data file, its lock file and the
 // directory its replacement is staged in.
-type placed struct{ target, lock, stage string }
+type placed struct {
+	target, lock, stage      string
+	targetParent, lockParent fileid.FileID
+}
 
 // beside is the default placement: the lock and the staged file sit beside the
 // data file. Every spelling of one file names one lock, so writers through
@@ -161,7 +189,8 @@ func beside(path string) (placed, error) {
 		return placed{}, err
 	}
 	target := leaf.Path()
-	return placed{target: target, lock: target + ".lock", stage: leaf.Folder().Path()}, nil
+	return placed{target: target, lock: target + ".lock", stage: leaf.Folder().Path(),
+		targetParent: leaf.Folder(), lockParent: leaf.Folder()}, nil
 }
 
 // leafOf is fileid.ResolveLeaf of path in this process's view, and a refusal
@@ -209,16 +238,19 @@ func writeAt(pl placed, base, data []byte) error {
 }
 
 func changeAt(pl placed, edit func([]byte) ([]byte, error), read func(string) ([]byte, error)) error {
-	unlock, err := lockAt(pl)
+	held, err := lockFileAt(pl)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer held.Close()
 	cur, err := read(pl.target)
 	if err != nil {
 		return err
 	}
 	next, err := edit(cur)
+	if err == Delete && next == nil {
+		return removeAt(context.Background(), pl, held, cur)
+	}
 	if err != nil {
 		return err
 	}
@@ -229,11 +261,11 @@ func changeAt(pl placed, edit func([]byte) ([]byte, error), read func(string) ([
 }
 
 func changeAtContext(ctx context.Context, pl placed, edit func([]byte) ([]byte, error), read func(context.Context, string) ([]byte, error)) error {
-	unlock, err := lockAtContext(ctx, pl)
+	held, err := lockAtContextMode(ctx, pl, false)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer held.Close()
 	cur, err := read(ctx, pl.target)
 	if err != nil {
 		return err
@@ -242,6 +274,9 @@ func changeAtContext(ctx context.Context, pl placed, edit func([]byte) ([]byte, 
 		return err
 	}
 	next, err := edit(cur)
+	if err == Delete && next == nil {
+		return removeAt(ctx, pl, held, cur)
+	}
 	if err != nil {
 		return err
 	}
@@ -264,21 +299,108 @@ func lock(path string) (func(), error) {
 	return lockAt(pl)
 }
 
+// maxLockReopens bounds how often one acquisition reopens a lock file that
+// was unlinked while it waited. Each reopen follows one removal by a holder.
+const maxLockReopens = 64
+
+var errLockFileMoving = errors.New("cas: the lock file keeps being removed")
+
 func lockAt(pl placed) (func(), error) {
+	return closeOnUnlock(lockFileAt(pl))
+}
+
+func closeOnUnlock(f *os.File, err error) (func(), error) {
+	if err != nil {
+		return nil, err
+	}
+	//unchecked: the returned unlock closure has no return value to report a close failure through
+	return func() { f.Close() }, nil
+}
+
+func lockFileAt(pl placed) (*os.File, error) {
 	for _, dir := range []string{filepath.Dir(pl.target), filepath.Dir(pl.lock)} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, err
 		}
 	}
-	f, err := os.OpenFile(pl.lock, os.O_CREATE|os.O_RDWR, 0o600)
+	return acquire(context.Background(), false, pathLock(pl.lock))
+}
+
+// lockFile is how one writer reaches its lock file: open opens it, and named
+// reports whether the file it locked is still the one its name holds.
+type lockFile struct {
+	open  func() (*os.File, error)
+	named func(*os.File) (bool, error)
+}
+
+// pathLock opens the lock file by its path, creating it if absent.
+func pathLock(path string) lockFile {
+	return lockFile{
+		open:  func() (*os.File, error) { return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) },
+		named: func(f *os.File) (bool, error) { return lockStillNamed(f, path) },
+	}
+}
+
+// acquire locks the file lf opens, shared or exclusive, and reopens it while
+// a holder unlinks it (lockStillNamed). Without a ctx deadline an exclusive
+// lock blocks in the kernel; otherwise the lock is tried until ctx ends.
+func acquire(ctx context.Context, shared bool, lf lockFile) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	block := ctx.Done() == nil && !shared
+	f, err := lf.open()
 	if err != nil {
 		return nil, err
 	}
-	if err := flock(f); err != nil {
-		f.Close()
-		return nil, err
+	reopened := 0
+	for {
+		acquired := true
+		if block {
+			err = flock(f)
+		} else {
+			acquired, err = tryFlockMode(f, shared)
+		}
+		if err != nil {
+			//unchecked: best-effort cleanup on a path that already returns a definite error
+			f.Close()
+			return nil, err
+		}
+		if acquired {
+			if err := ctx.Err(); err != nil {
+				f.Close()
+				return nil, err
+			}
+			named, err := lf.named(f)
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+			if named {
+				return f, nil
+			}
+			// The lock file was unlinked while this handle waited: the
+			// lock now lives in the file the name holds.
+			//unchecked: the handle names an unlinked lock file and is reopened
+			f.Close()
+			if reopened++; reopened == maxLockReopens {
+				return nil, errLockFileMoving
+			}
+			if f, err = lf.open(); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			//unchecked: best-effort cleanup on a path that already returns a definite error
+			f.Close()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return func() { f.Close() }, nil
 }
 
 // LockContext holds the same native process lock used by CAS updates. Shared
@@ -291,16 +413,16 @@ func LockContext(ctx context.Context, path string, shared bool) (func(), error) 
 	}
 	bounded, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return lockAtContextMode(bounded, pl, shared)
+	return closeOnUnlock(lockAtContextMode(bounded, pl, shared))
 }
 
 func lockAtContext(ctx context.Context, pl placed) (func(), error) {
-	return lockAtContextMode(ctx, pl, false)
+	return closeOnUnlock(lockAtContextMode(ctx, pl, false))
 }
 
-func lockAtContextMode(ctx context.Context, pl placed, shared bool) (func(), error) {
+func lockAtContextMode(ctx context.Context, pl placed, shared bool) (*os.File, error) {
 	if ctx.Done() == nil && !shared {
-		return lockAt(pl)
+		return lockFileAt(pl)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -310,35 +432,7 @@ func lockAtContextMode(ctx context.Context, pl placed, shared bool) (func(), err
 			return nil, err
 		}
 	}
-	f, err := os.OpenFile(pl.lock, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		acquired, err := tryFlockMode(f, shared)
-		if err != nil {
-			//unchecked: best-effort cleanup on a path that already returns a definite error
-			f.Close()
-			return nil, err
-		}
-		if acquired {
-			if err := ctx.Err(); err != nil {
-				f.Close()
-				return nil, err
-			}
-			//unchecked: the returned unlock closure has no return value to report a close failure through
-			return func() { f.Close() }, nil
-		}
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			//unchecked: best-effort cleanup on a path that already returns a definite error
-			f.Close()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-	}
+	return acquire(ctx, shared, pathLock(pl.lock))
 }
 
 // afterStage runs between staging and the rename. Tests set it to kill a writer
@@ -460,15 +554,22 @@ func replaceAtContext(ctx context.Context, pl placed, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := retry(func() error { return rename(tmp, pl.target) }); err != nil {
+	replace := func() error { return rename(tmp, pl.target) }
+	if commitCheckFrom(ctx) != nil {
+		replace = func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return renameFileAtCommit(ctx, tmp, pl.target)
+		}
+	}
+	if err := retry(replace); err != nil {
 		//unchecked: best-effort staged-temp-file cleanup on a path that already returns a definite error
 		os.Remove(tmp)
 		return err
 	}
 	return syncParent(filepath.Dir(pl.target))
 }
-
-func readFile(path string) ([]byte, error) { return readFileLimit(context.Background(), path, 0) }
 
 // readFileLimit reads path, bounded by maxBytes when positive, and retries a
 // denied open until its try count or ctx ends.
@@ -478,27 +579,7 @@ func readFileLimit(ctx context.Context, path string, maxBytes int64) ([]byte, er
 		return nil, err
 	}
 	defer root.Close()
-	var f *os.File
-	// A read races every writer's rename. While a replaced file is being
-	// deleted, opening its name answers access denied or a sharing violation;
-	// the rename already retries those, and the read does too, until its try
-	// count or the caller's context ends.
-	for tries := 0; ; tries++ {
-		if maxBytes > 0 {
-			f, err = openBoundedRecord(root, filepath.Base(path))
-		} else {
-			f, err = root.Open(filepath.Base(path))
-		}
-		if err == nil || !transient(err) || tries >= 2000 {
-			break
-		}
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%w: %w: %w", ErrRefused, ctx.Err(), err)
-		}
-		if tries >= 50 {
-			time.Sleep(time.Millisecond)
-		}
-	}
+	f, err := openRetrying(ctx, func() (*os.File, error) { return openRecord(root, path, maxBytes > 0) })
 	if err != nil {
 		return nil, err
 	}
@@ -511,8 +592,15 @@ func readFileLimit(ctx context.Context, path string, maxBytes int64) ([]byte, er
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("cas: bounded record must be regular")
+		return nil, errBoundedIrregular
 	}
+	return readBounded(f, maxBytes)
+}
+
+var errBoundedIrregular = errors.New("cas: bounded record must be regular")
+
+// readBounded reads f to its end, refusing more than maxBytes.
+func readBounded(f *os.File, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err == nil && int64(len(data)) > maxBytes {
 		return nil, ErrTooLarge
@@ -520,12 +608,32 @@ func readFileLimit(ctx context.Context, path string, maxBytes int64) ([]byte, er
 	return data, err
 }
 
+// openRetrying runs open until it succeeds or fails for good. A read races
+// every writer's rename. While a replaced file is being deleted, opening its
+// name answers access denied or a sharing violation; the rename already
+// retries those, and the open does too, until its try count or the caller's
+// context ends.
+// The first 50 tries run back to back and each later one waits 1 ms, so
+// the 2001 tries last several seconds (README).
+func openRetrying(ctx context.Context, open func() (*os.File, error)) (*os.File, error) {
+	var f *os.File
+	err := recordfile.RetryTries(ctx, recordfile.Tries{Max: 2001, Spin: 51, Pause: time.Millisecond, Held: transient},
+		func() (err error) {
+			f, err = open()
+			return err
+		})
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return nil, fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+	return f, err
+}
+
 // rename replaces path with tmp through an os.Root at the deepest directory
 // holding both, which keeps the replace-with-POSIX-semantics rename when a
 // placement stages in another directory of the same volume.
 func rename(tmp, path string) error { return renameFile(tmp, path) }
 
-func renameRoot(tmp, path string) error {
+func renameRoot(ctx context.Context, tmp, path string) error {
 	dir := filepath.Dir(path)
 	if filepath.Dir(tmp) != dir {
 		dir = commonDir(filepath.Dir(tmp), dir)
@@ -547,6 +655,9 @@ func renameRoot(tmp, path string) error {
 		if err == nil {
 			err = ErrOutsideRoot
 		}
+		return err
+	}
+	if err := checkCommit(ctx); err != nil {
 		return err
 	}
 	return root.Rename(from, to)
@@ -575,12 +686,13 @@ func stageIn(dir, name string, data []byte) (string, error) {
 	return f.Name(), nil
 }
 
+// retry repeats a rename refused by a holder 1000 times back to back
+// (README). A refused commit check ends it at once.
 func retry(op func() error) error {
-	var err error
-	for range 1000 {
-		if err = op(); !transient(err) {
-			return err
-		}
-	}
-	return err
+	return recordfile.RetryTries(context.Background(), recordfile.Tries{Max: 1000, Spin: 1000, Held: renameHeld}, op)
+}
+
+func renameHeld(err error) bool {
+	var refused *commitCheckFailure
+	return transient(err) && !errors.As(err, &refused)
 }

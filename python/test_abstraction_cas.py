@@ -1,4 +1,8 @@
-"""The five invariants of abstraction-cas/README.md, as stress. Mirrors abstraction-cas/go/cas_test.go."""
+"""The six invariants of abstraction-cas/README.md, as stress, placement included.
+
+Mirrors abstraction-cas/go/cas_test.go and, for a placement (CAS-L1),
+abstraction-cas/go/placement_test.go.
+"""
 
 import os
 import pathlib

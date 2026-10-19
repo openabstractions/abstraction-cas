@@ -160,13 +160,22 @@ done
 has_apache_text() { grep -q 'Apache License' "$1" 2>/dev/null && [ "$(wc -c < "$1")" -gt 10000 ]; }
 
 newest_tag() {   # $1 repo $2 prefix ("python/", "cpp/", "go/") -> newest vX.Y.Z, v kept for the Go proxy, or empty
-    git ls-remote --tags "https://github.com/$ORG/$1.git" "$2v[0-9]*.[0-9]*.[0-9]*" 2>/dev/null \
-        | awk '{print $2}' | sed 's#refs/tags/##' | grep -v '\^{}$' | sort -V | tail -1 | sed "s#^$2##"
+    # A failed ls-remote is unknown, never "no tag": git's stderr goes to stderr and it returns 1.
+    local refs
+    if ! refs=$(git ls-remote --tags "https://github.com/$ORG/$1.git" "$2v[0-9]*.[0-9]*.[0-9]*" 2>"$WORK/ls-remote.err"); then
+        printf 'git ls-remote github.com/%s/%s failed: %s' "$ORG" "$1" "$(tr '\n' ' ' < "$WORK/ls-remote.err")" >&2
+        return 1
+    fi
+    printf '%s\n' "$refs" | awk '{print $2}' | sed 's#refs/tags/##' | grep -v '\^{}$' | sort -V | tail -1 | sed "s#^$2##"
 }
 
 tag_check() {   # $1 label $2 repo $3 prefix $4 version inside the artifact
     # A wheel and a CMake package spell the version without the v a tag carries.
-    tag=$(newest_tag "$2" "$3"); tag=${tag#v}
+    if ! tag=$(newest_tag "$2" "$3" 2>"$WORK/tag.err"); then
+        record FAIL "$1: cannot read tags: $(cat "$WORK/tag.err")"
+        return 0
+    fi
+    tag=${tag#v}
     if [ -z "$tag" ]; then
         record ABSENT "$1: no ${3}vX.Y.Z tag on github.com/$ORG/$2 — version $4 inside the artifact matches nothing yet"
     elif [ "$tag" = "$4" ]; then
@@ -472,7 +481,10 @@ while IFS=' ' read -r repo suffix; do
     [ -n "$repo" ] || continue
     [ "$suffix" = "-" ] && suffix=""
     modpath="github.com/$ORG/$repo${suffix:+/$suffix}"
-    version=$(newest_tag "$repo" "${suffix:+$suffix/}")
+    if ! version=$(newest_tag "$repo" "${suffix:+$suffix/}" 2>"$WORK/tag.err"); then
+        record FAIL "$modpath: cannot read tags: $(cat "$WORK/tag.err")"
+        continue
+    fi
     if [ -z "$version" ]; then
         record ABSENT "$modpath: no ${suffix:+$suffix/}vX.Y.Z tag on github.com/$ORG/$repo — nothing published to open"
         continue

@@ -9,35 +9,30 @@ previous complete value, and two writers cannot silently overwrite each other's
 changes. [`Read`](https://openabstractions.github.io/reference.html#concept-cas.read-file) returns the whole value, [`Write`](https://openabstractions.github.io/reference.html#concept-cas.write-file) replaces the value only when it
 still matches, and [`Change`](https://openabstractions.github.io/reference.html#concept-cas.change) edits under the shared operating-system lock.
 
-## Ownership and compatibility
+**What's new here:** Each service used to hand-roll its own state-file writer.
+CAS gives every service one lock, one rename and one Go writer for its state.
 
-The 0.8 target is one Go CAS writer inside services and providers (TD3).
-Applications use generated clients of the service that owns their state; they
-do not open that service's files. CAS itself adds no daemon or public endpoint.
-The [contract](CONTRACT.md#ownership-and-compatibility) distinguishes this target
-from retained compatibility source.
+## Example
 
-The C++ standalone package and its existing API remain available for historical
-compatibility; CAS is omitted from the aggregate root C++ SDK. The unpublished
-C ABI1 and migration-only control API were withdrawn before publication. Go's
-behavior, CGO-disabled builds and Go 1.25 floor remain unchanged, with no new
-native runtime dependency. A-LANDED records the completed selective source
-retirement (`backlog/history/A-LANDED.md`). Python source still travels in pinned
-adopter archives. Its presence is not a new Python-writer adoption path.
+```go
+import cas "github.com/openabstractions/abstraction-cas/go"
 
-## The problem
+err := cas.Change(path, func(cur []byte) ([]byte, error) {
+    var f file
+    if cur != nil {
+        json.Unmarshal(cur, &f)
+    }
+    f.Apps = append(f.Apps, app)
+    return json.Marshal(f)
+})
+```
 
-Every service that keeps state in a file rewrites it, and two writers on one
-file lose each other's updates unless they agree on a lock and a rename. Each
-service of ours hand-rolled its own writer. This is the floor under all of them:
-one lock, one rename, one Go writer owner for service state. It makes no
-capability claim; [CONTRACT.md](CONTRACT.md) holds the rules for where its
-lock lives. A stranger implementing `job` needs its page, not this.
-
-The example is in [Example](#example).
+The read retries, placements and the Python and C++ calls are in [Read, write and change](#read-write-and-change).
 
 The Go implementation is a direct provider utility with no discoverable service
-contract. The Python and C++ material below documents retained compatibility.
+contract and no capability claim. [CONTRACT.md](CONTRACT.md) holds the rules
+for where its lock lives. The Python and C++ material below documents retained
+compatibility.
 
 ## Words
 
@@ -73,20 +68,7 @@ service through the facade: https://openabstractions.org/adopt.html
 Whether to adopt this at all, what it costs and what is not proven:
 [Adopting](CONTRIBUTING.md#adopting).
 
-## Example
-
-```go
-import cas "github.com/openabstractions/abstraction-cas/go"
-
-err := cas.Change(path, func(cur []byte) ([]byte, error) {
-    var f file
-    if cur != nil {
-        json.Unmarshal(cur, &f)
-    }
-    f.Apps = append(f.Apps, app)
-    return json.Marshal(f)
-})
-```
+## Read, write and change
 
 A read on Windows retries an open that answers access denied or a sharing
 violation, because a writer's replace gives those answers for an instant. A
@@ -106,8 +88,7 @@ Retained compatibility source exposes the same three calls in
 `python/abstraction_cas.py` (`read`, `write`, `change`,
 `None` for missing, `Moved`) and `cpp/include/abstraction/cas.h` (`std::nullopt`
 for missing, `Moved` thrown, an edit refuses by throwing). All three share one
-lock and one rename. The historical Windows receipts below retain their stated
-revision and scope. Reproduce that compatibility scenario with
+lock and one rename. Reproduce the mixed-language scenario with
 `CAS_CPP=<standalone-cas-build>/Release/test_cas.exe python tests/mixed.py 3`;
 `scripts/results.sh` requires the same explicit standalone `CAS_CPP` selection
 for `CAS-MIXED1`. It is outside the normal aggregate SDK check.
@@ -174,6 +155,9 @@ writer with another lock passes all of them and loses updates against ours.
   `flock(LOCK_EX)`. Not `fcntl`, `lockf` or an OFD lock: on Linux those are a
   separate lock table, invisible to `flock`. Not `msvcrt.locking`: it retries
   once a second and fails after ten.
+- **A held folder names the same lock.** Go's `ChangeLimitAt` locks
+  `<name>.lock` in the folder its handle holds, the lock a pathname writer of
+  that folder and leaf takes ([CAS-L3](CONTRACT.md#lock)).
 - **`Write` and `Change` hold it from before the read to after the rename.
   `Read` never takes it.**
 - **Missing and empty are different values**, and a `Change` between them
@@ -232,19 +216,15 @@ What may break:
   no other writer's update is lost, and the file still holds the previous
   value. A handle opened with `FILE_SHARE_DELETE` keeps reading the bytes it
   opened while the rename succeeds under it, 2 ms measured.
-- Over SMB, measured before Go refused a share
-  ([CAS-L2](CONTRACT.md#lock)); the Python and C++ figures stand. Every open
-  handle on the data file blocks the replace, ours included, share-delete or not, from the same client or another process on
-  it: the fallback rename fails with `ERROR_ACCESS_DENIED`, 11 to 126 ms a
-  try, so the 1000 tries last 25 s in Python and 31 s in C++ under a held
-  handle, and Go's `os.Root` rename does not return at all — killed at 90 s,
-  its temporary left behind. A reader that polls keeps the tries failing for as
-  long as it polls: six writers and three readers of ours on one share stalled
-  at 85 and 50 of 600, C++ and Python returned the error, Go never returned. A
-  process on the server holding the file open blocks nothing,
-  and the server's own rename is never blocked. `Read` over SMB can itself
-  fail with `ERROR_ACCESS_DENIED` on open while the server renames underneath
-  it, rather than returning either value.
+- Over SMB (Python and C++; Go refuses a share, [CAS-L2](CONTRACT.md#lock)),
+  every open handle on the data file blocks the replace, share-delete or not,
+  from the same client or another process on it: the fallback rename fails
+  with `ERROR_ACCESS_DENIED`, 11 to 126 ms a try, and the 1000 tries last 25 s
+  in Python and 31 s in C++ under a held handle. A reader that polls keeps the
+  tries failing for as long as it polls. A process on the server holding the
+  file open blocks nothing, and the server's own rename is never blocked.
+  `Read` over SMB can itself fail with `ERROR_ACCESS_DENIED` on open while the
+  server renames underneath it.
 - Every write is an fsync: about 6 ms on Windows; on macOS, where both
   flushes are `F_FULLFSYNC`, about 8 ms (Go, 200 writes). Right for a policy file
   written at human rate; wrong for a lease renewed every millisecond.
@@ -254,24 +234,20 @@ What may break:
   access and backup semantics. `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`
   and `ERROR_INVALID_PARAMETER` acknowledge the change without a directory
   durability guarantee; other failures, including access denied, are returned.
-  The retained Windows C++ compatibility writer still flushes only the file.
+  The retained Windows C++ compatibility writer flushes only the file.
   Without a directory flush a power cut can lose the rename: the previous
-  value survives, the acknowledged one may not. Go and C++ `fsync` the
+  value survives, the acknowledged one may not. Go, C++ and Python `fsync` the
   directory on POSIX and treat `EINVAL` and `ENOTSUP` as a file system that
-  cannot, as Python does. On macOS every writer flushes the staged file and
-  the directory with `fcntl(F_FULLFSYNC)`, because plain `fsync` leaves them in
-  the drive cache; a volume that answers `ENOTSUP` gets plain `fsync`. Any
-  other error on the staged file fails the write; on the directory `EINVAL`
-  and `ENOTSUP` still count as a file system that cannot flush. Go's `Sync` falls back on `ENOTSUP` alone, so
-  the other languages use that set too. Python opens the directory and flushes it — `fsync` on POSIX, `FlushFileBuffers` on a
-  `FILE_FLAG_BACKUP_SEMANTICS` handle on Windows — and raises anything it does
-  not recognise. Where the volume answers `ERROR_INVALID_FUNCTION`,
-  `ERROR_NOT_SUPPORTED` or `ERROR_ACCESS_DENIED` — Samba over SMB is the one we
-  have met — the write is acknowledged without that guarantee. The flush costs
-  0.1 ms on NTFS, 1.7 ms on ext4 and 33 ms on the NAS's btrfs. What it buys is
-  the rename reaching the disk, not that the file system would have lost it
-  without it: whether NTFS, ext4, btrfs or APFS keep the rename anyway is a
-  power-cut test nobody has run.
+  cannot flush. On macOS every writer flushes the staged file and the
+  directory with `fcntl(F_FULLFSYNC)`, because plain `fsync` leaves them in
+  the drive cache; a volume that answers `ENOTSUP` gets plain `fsync`, and any
+  other error on the staged file fails the write. Python on Windows flushes a
+  `FILE_FLAG_BACKUP_SEMANTICS` directory handle and acknowledges the write
+  without that guarantee where the volume answers `ERROR_INVALID_FUNCTION`,
+  `ERROR_NOT_SUPPORTED` or `ERROR_ACCESS_DENIED` (Samba over SMB); it raises
+  anything else. The flush costs 0.1 ms on NTFS, 1.7 ms on ext4 and 33 ms on
+  btrfs. No power-cut test has measured whether NTFS, ext4, btrfs or APFS keep
+  the rename without it.
 - A writer killed between staging and renaming — power cut, `TerminateProcess`,
   `SIGKILL` — leaves one `<name>.<unique>.tmp` beside the file. The data file
   is untouched and still holds its previous value, and nothing removes the
@@ -305,23 +281,25 @@ What may break:
   the nested mutation with `std::logic_error`. Nesting on a different file is fine
   and is how a record and its index are written together.
 - An edit that returns no value where the file holds one is refused —
-  `NoValue` in Python, `ErrNoValue` in Go — and the file is left as it was. It
-  is not a way to empty a file (write an empty value) or to delete one (there
-  is no delete). An edit that returns what it was given changes nothing, and on
-  a missing file that means the file stays missing. C++ cannot express it: its
-  `Edit` returns `std::string`.
-- The lock file stays. Delete the data file and `<path>.lock` together; under a
-  placement, the data file and `<side>/<rel>.lock`.
+  `NoValue` in Python, `ErrNoValue` in Go. An edit that
+  returns what it was given changes nothing, including a missing Go value.
+  C++ `Edit` returns `std::string`.
+- Go `Remove(path, base)` removes the data entry only while its presence and
+  bytes match `base`. Go edits can return `nil, cas.Delete` to remove the value
+  they read. Removal admits regular files and keeps the existing lock file
+  named. Other writers of the entry use the same lock. Retirement of the whole
+  data and lock lifetime requires stopping every user of those files first.
+- Go `SetAside(path, max, damaged, now)` moves a damaged regular file while
+  holding that lock. The predicate decides from the held file, bounded by
+  `max`. Oversized contents need no read. Valid or absent entries return
+  `ErrChanged`. An occupied `.bad-<UTC>` name takes the next numeric suffix.
 
 ## Conformance
 
 [`tests/mixed.py`](tests/mixed.py): two Go, two C++ and two Python writers making 100
 changes each to one file whose name is the last line of
-[`names.list`](names.list) — an emoji, a CJK pair, a macron and a combining
-acute, because until 2026-09-09 no test in any language used a file name longer
-than one ASCII letter and the Windows rename in Python had been counting code
-points where the kernel counts UTF-16 units — a reader per language spinning
-through every rename —
+[`names.list`](names.list) (an emoji, a CJK pair, a macron and a combining
+acute), with a reader per language spinning through every rename —
 [`CAS-MIXED1.txt`](https://github.com/openabstractions/abstractions/blob/main/docs/results/CAS-MIXED1.txt).
 Windows; macOS `UNPROVEN`. Each language's own tests are named above.
 
@@ -369,23 +347,28 @@ These adapters use the existing native provider and preserve its errors.
 The original functions and callback-based Change remain available unchanged.
 
 Read returns a Value: absent data means no file; present empty data means an
-empty file. Data is arbitrary bytes, not UTF-8 text. Write compares presence
-as well as bytes before replacement. Generated Go, C++ and Python descriptors
-include canonical Base64 record codecs; codec availability does not imply IPC.
-The Python descriptor is generated source under `py/`; it is not yet wired into
-the existing Python package's installed public API.
+empty file. Data is arbitrary bytes. Write compares presence as well as bytes
+before replacement, and propagates native Go `ErrMoved` and C++ `Moved` on a
+mismatch. Generated Go, C++ and Python descriptors include canonical Base64
+record codecs and imply no IPC. The Python descriptor under `py/` is generated
+source outside the Python package's installed API.
 
 For an installed C++ dependency, configure and build `cpp/`, then run
 `cmake --install <build> --config Release --prefix <prefix>`. Consumers use
-`find_package(abstraction_cas 0.8 CONFIG REQUIRED)` and link `abstraction::cas`.
+`find_package(abstraction_cas 0.9 CONFIG REQUIRED)` and link `abstraction::cas`.
 The install includes both the native and generated headers. A standalone
 consumer regression lives at `cpp/test/installed`: configure it with
 `-DCMAKE_PREFIX_PATH=<prefix>`, build it, then run CTest in its build directory.
 
-Write propagates native Go `ErrMoved` and C++ `Moved` on comparison mismatch.
-The schema currently documents that error in prose: the generator does not yet
-support declared `exception`/`throws` types. Its RPC `ServiceError` mechanism
-is not emitted for this direct API and does not replace those native errors.
+## Ownership and compatibility
+
+The 0.8 target is one Go CAS writer inside services and providers (TD3).
+Applications use generated clients of the service that owns their state and
+never open that service's files. CAS adds no daemon or public endpoint. The
+[contract](CONTRACT.md#ownership-and-compatibility) separates this target
+from retained compatibility source. The standalone C++ package keeps its
+existing API outside the aggregate root C++ SDK. Python source travels in
+pinned adopter archives and opens no new Python-writer adoption path.
 
 <!-- BEGIN GENERATED PERMISSION DEFINITIONS -->
 

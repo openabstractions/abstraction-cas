@@ -144,9 +144,10 @@ func (p *Placement) place(path string) (placed, error) {
 	// folder below root that does not exist yet holds no alias; WithinRel
 	// places it by its deepest existing folder.
 	var target string
+	var targetParent fileid.FileID
 	switch leaf, err := leafOf(path, false); {
 	case err == nil:
-		target = leaf.Path()
+		target, targetParent = leaf.Path(), leaf.Folder()
 	case errors.Is(err, fs.ErrNotExist):
 		pending, err := fileid.Pending(context.Background(), fileid.Self, path)
 		if err != nil {
@@ -187,7 +188,8 @@ func (p *Placement) place(path string) (placed, error) {
 	if _, inside, err := physicalRelative(mirror.Path(), p.side); err != nil || !inside {
 		return placed{}, ErrOutsideRoot
 	}
-	return placed{target: target, lock: mirror.Path() + ".lock", stage: mirror.Folder().Path()}, nil
+	return placed{target: target, lock: mirror.Path() + ".lock", stage: mirror.Folder().Path(),
+		targetParent: targetParent, lockParent: mirror.Folder()}, nil
 }
 
 // The mirror consists of verified physical remainder components. Resolve each
