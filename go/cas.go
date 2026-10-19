@@ -416,6 +416,36 @@ func LockContext(ctx context.Context, path string, shared bool) (func(), error) 
 	return closeOnUnlock(lockAtContextMode(bounded, pl, shared))
 }
 
+// LockHeld reports whether an exclusive holder holds the lock LockContext takes
+// for path. It tries a shared lock once and waits for nothing. It creates
+// nothing: a folder or lock file that does not exist is a lock nobody holds.
+func LockHeld(path string) (bool, error) {
+	if err := LocalPath(path); err != nil {
+		return false, err
+	}
+	leaf, err := leafOf(path, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	f, err := os.Open(leaf.Path() + ".lock")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	//unchecked: closing releases the probe's shared lock; nothing else is held
+	defer f.Close()
+	acquired, err := tryFlockMode(f, true)
+	if err != nil {
+		return false, err
+	}
+	return !acquired, nil
+}
+
 func lockAtContext(ctx context.Context, pl placed) (func(), error) {
 	return closeOnUnlock(lockAtContextMode(ctx, pl, false))
 }
