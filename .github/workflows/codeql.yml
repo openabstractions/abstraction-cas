@@ -13,7 +13,7 @@ name: CodeQL
 # no siblings.
 on:
   push:
-    branches: [main]
+    branches: [main, release_candidate]
   pull_request:
   workflow_dispatch:
 
@@ -53,7 +53,7 @@ jobs:
       - name: compile Go for analysis
         if: matrix.language == 'go'
         working-directory: ${{ github.event.repository.name }}/go
-        run: go build -mod=readonly ./...
+        run: go mod download all && go build -mod=readonly ./...
       - name: compile cas for analysis
         if: matrix.language == 'c-cpp'
         working-directory: ${{ github.event.repository.name }}
