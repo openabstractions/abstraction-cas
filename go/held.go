@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/openabstractions/abstraction-identity/fileid"
 )
@@ -129,12 +131,39 @@ func admitHeld(ctx context.Context, parent fileid.Handle, name string) (heldFold
 	return heldFolder{h: parent, shared: shared}, nil
 }
 
+// oneHost maps identity's locality answers: a path off this host's local
+// volumes is refused as one the lock cannot hold, and a volume that has not
+// yet said whether it is local answers an *UnavailableError the caller can
+// retry.
 func oneHost(err error) error {
+	var unknown *fileid.LocalityUnknownError
+	if errors.As(err, &unknown) {
+		log.Printf("cas: the volume at %s did not say whether it is local within the caller's %v; the write can be tried again", unknown.Mount, unknown.Waited.Round(time.Millisecond))
+		return &UnavailableError{Reason: ReasonVolumeNotAnswering, Err: err}
+	}
 	if errors.Is(err, fileid.ErrNotLocalPath) {
 		return fmt.Errorf("cas: the lock holds within one host: %w", err)
 	}
 	return err
 }
+
+// ReasonVolumeNotAnswering is the reason of an UnavailableError for a volume
+// that did not say whether it is local in the caller's time.
+const ReasonVolumeNotAnswering = "volume:not_answering"
+
+// UnavailableError answers a lock or write that cannot go ahead now and can
+// be tried again. Reason names why; Err is the cause.
+type UnavailableError struct {
+	Reason string
+	Err    error
+}
+
+func (e *UnavailableError) Error() string {
+	return "cas: unavailable (" + e.Reason + "): " + e.Err.Error()
+}
+
+// Unwrap is the cause.
+func (e *UnavailableError) Unwrap() error { return e.Err }
 
 // admitLeaf turns a lock or record f, opened relative to the held folder,
 // into a Handle before anything acts on it: FromFile admits its volume
@@ -218,7 +247,11 @@ func readHeld(ctx context.Context, folder heldFolder, name string, maxBytes int6
 	if err != nil {
 		return fileid.Handle{}, nil, err
 	}
-	data, err := readBounded(h.File(), maxBytes)
+	size := int64(0)
+	if info, statErr := h.File().Stat(); statErr == nil {
+		size = info.Size()
+	}
+	data, err := readBounded(ctx, h.File(), size, maxBytes)
 	if err != nil {
 		return fileid.Handle{}, nil, errors.Join(err, h.Close())
 	}

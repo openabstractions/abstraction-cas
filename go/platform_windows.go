@@ -238,3 +238,35 @@ func tryFlockMode(f *os.File, shared bool) (bool, error) {
 	}
 	return false, &os.PathError{Op: "lock", Path: f.Name(), Err: e}
 }
+
+// renameInFolder replaces the placement's data file with tmp, a file staged in
+// the same folder. The folder is the one beside resolved: it is opened once,
+// its identity must still equal that resolution, and both names are looked
+// up relative to that handle, so no path is walked again.
+func renameInFolder(pl placed, tmp string) error {
+	folder, err := fileid.Open(context.Background(), fileid.Self, pl.targetParent.Path(), fileid.Options{})
+	if err != nil {
+		return err
+	}
+	defer folder.Close()
+	if !folder.FileID().Equal(pl.targetParent) {
+		return ErrMoved
+	}
+	name, err := windows.NewNTUnicodeString(filepath.Base(tmp))
+	if err != nil {
+		return err
+	}
+	oa := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(folder.File().Fd()), ObjectName: name}
+	oa.Length = uint32(unsafe.Sizeof(oa))
+	var handle windows.Handle
+	var status windows.IO_STATUS_BLOCK
+	err = windows.NtCreateFile(&handle, windows.DELETE|windows.SYNCHRONIZE, &oa, &status, nil, 0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
+		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	if err != nil {
+		return renameError(tmp, pl.target, err)
+	}
+	defer windows.CloseHandle(handle)
+	return renameHeldFile(nil, handle, folder.File(), filepath.Base(pl.target), tmp, pl.target,
+		windows.FILE_RENAME_REPLACE_IF_EXISTS|windows.FILE_RENAME_POSIX_SEMANTICS)
+}

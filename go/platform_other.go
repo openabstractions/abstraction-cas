@@ -77,3 +77,7 @@ func openRecord(root *os.Root, path string, bounded bool) (*os.File, error) {
 	}
 	return root.Open(filepath.Base(path))
 }
+
+// renameInFolder replaces the placement's data file with tmp through an
+// os.Root at their shared folder.
+func renameInFolder(pl placed, tmp string) error { return renameFile(tmp, pl.target) }

@@ -81,7 +81,11 @@ a share passes that check, and writers through it lock across hosts. On
 Linux a network file system and a FUSE mount of unknown type are refused, on
 macOS a volume without `MNT_LOCAL`, and on both a volume that does not
 report its type within identity's deadline of 500 ms; such a write is
-refused where it used to wait. In WSL a Windows drive under `/mnt` is a 9P
+refused where it used to wait.
+Identity's deadline is now the caller's own (identity ID-F3); a volume that
+does not report in that time is not known yet, and the write answers
+`unavailable`, reason `volume:not_answering`, to be tried again.
+In WSL a Windows drive under `/mnt` is a 9P
 file system and is refused: its Windows writers lock through another kernel.
 In Go `cas.LocalPath` gives the same answer for a store's root, and the error
 matches `errors.Is(err, identity.ErrNotLocalPath)`. [`Read`](https://openabstractions.github.io/reference.html#concept-cas.read-file) takes no lock and

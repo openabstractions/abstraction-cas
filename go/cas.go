@@ -123,7 +123,7 @@ func ChangeLimitContext(ctx context.Context, path string, maxBytes int64, edit f
 	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
 		return errors.New("cas: invalid read limit")
 	}
-	pl, err := beside(path)
+	pl, err := besideContext(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -188,42 +188,67 @@ func beside(path string) (placed, error) {
 	if err != nil {
 		return placed{}, err
 	}
+	return placedAt(leaf), nil
+}
+
+// besideContext is beside with the locality question and the lock's leaf
+// bounded by ctx.
+func besideContext(ctx context.Context, path string) (placed, error) {
+	if err := identity.LocalPathContext(ctx, path); err != nil {
+		return placed{}, oneHost(err)
+	}
+	leaf, err := leafOfContext(ctx, path, true)
+	if err != nil {
+		return placed{}, err
+	}
+	return placedAt(leaf), nil
+}
+
+// placedAt is the data file, its lock and its stage beside leaf.
+func placedAt(leaf fileid.Leaf) placed {
 	target := leaf.Path()
 	return placed{target: target, lock: target + ".lock", stage: leaf.Folder().Path(),
-		targetParent: leaf.Folder(), lockParent: leaf.Folder()}, nil
+		targetParent: leaf.Folder(), lockParent: leaf.Folder()}
 }
 
 // leafOf is fileid.ResolveLeaf of path in this process's view, and a refusal
 // named as the lock's. With create, a missing folder is created first, as
 // the lock creates it; without, a missing folder answers fs.ErrNotExist.
 func leafOf(path string, create bool) (fileid.Leaf, error) {
-	leaf, err := fileid.ResolveLeaf(context.Background(), fileid.Self, path)
+	return leafOfContext(context.Background(), path, create)
+}
+
+// leafOfContext is leafOf within ctx.
+func leafOfContext(ctx context.Context, path string, create bool) (fileid.Leaf, error) {
+	leaf, err := fileid.ResolveLeaf(ctx, fileid.Self, path)
 	if create && errors.Is(err, fs.ErrNotExist) {
-		pending, pendingErr := fileid.Pending(context.Background(), fileid.Self, path)
+		pending, pendingErr := fileid.Pending(ctx, fileid.Self, path)
 		if pendingErr != nil {
 			return fileid.Leaf{}, pendingErr
 		}
 		if err := os.MkdirAll(filepath.Dir(pending.Path()), 0o700); err != nil {
 			return fileid.Leaf{}, err
 		}
-		leaf, err = fileid.ResolveLeaf(context.Background(), fileid.Self, path)
+		leaf, err = fileid.ResolveLeaf(ctx, fileid.Self, path)
 	}
-	if errors.Is(err, identity.ErrNotLocalPath) {
-		return fileid.Leaf{}, fmt.Errorf("cas: the lock holds within one host: %w", err)
+	if err != nil {
+		return fileid.Leaf{}, oneHost(err)
 	}
-	return leaf, err
+	return leaf, nil
 }
 
 // LocalPath reports whether Write, Change and Sweep, and a placement's root
 // and side, accept path (CAS-L2). The lock holds within one host, so a path
 // off this host's local volumes is refused with identity's reason; the error
 // matches errors.Is(err, identity.ErrNotLocalPath) and names the path once.
-// A store that writes through cas calls it where its root is configured, and
+// A volume that has not said whether it is local within the default call
+// time answers an *UnavailableError with reason volume:not_answering, which
+// the caller can retry. A store that writes through cas calls it where its root is configured, and
 // the refusal comes there, before the first write. A relative path is read
 // against the working folder, as Write reads it.
 func LocalPath(path string) error {
 	if err := identity.LocalPath(path); err != nil {
-		return fmt.Errorf("cas: the lock holds within one host: %w", err)
+		return oneHost(err)
 	}
 	return nil
 }
@@ -542,7 +567,11 @@ func writeReadAt(pl placed, base, data []byte, read func(string) ([]byte, error)
 	if afterStage != nil {
 		afterStage(tmp)
 	}
-	if err := retry(func() error { return rename(tmp, pl.target) }); err != nil {
+	replace := func() error { return rename(tmp, pl.target) }
+	if pl.stage == filepath.Dir(pl.target) && pl.targetParent != (fileid.FileID{}) {
+		replace = func() error { return renameInFolder(pl, tmp) }
+	}
+	if err := retry(replace); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -614,28 +643,46 @@ func readFileLimit(ctx context.Context, path string, maxBytes int64) ([]byte, er
 		return nil, err
 	}
 	defer f.Close()
-	if maxBytes == 0 {
-		return io.ReadAll(f)
-	}
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
+	if maxBytes == 0 {
+		return readBounded(ctx, f, info.Size(), math.MaxInt64-1)
+	}
 	if !info.Mode().IsRegular() {
 		return nil, errBoundedIrregular
 	}
-	return readBounded(f, maxBytes)
+	return readBounded(ctx, f, info.Size(), maxBytes)
 }
 
 var errBoundedIrregular = errors.New("cas: bounded record must be regular")
 
-// readBounded reads f to its end, refusing more than maxBytes.
-func readBounded(f *os.File, maxBytes int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err == nil && int64(len(data)) > maxBytes {
-		return nil, ErrTooLarge
+// readBounded reads r to its end, refusing more than maxBytes. It reads in
+// steps of at most 1 MiB, sized from the expected size, and stops when ctx
+// ends, so a read takes no longer than its caller.
+func readBounded(ctx context.Context, r io.Reader, size, maxBytes int64) ([]byte, error) {
+	var data []byte
+	chunk := make([]byte, min(1<<20, max(512, size+1)))
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, err := r.Read(chunk)
+		data = append(data, chunk[:n]...)
+		if int64(len(data)) > maxBytes {
+			return nil, ErrTooLarge
+		}
+		if err == io.EOF {
+			if data == nil {
+				data = []byte{}
+			}
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return data, err
 }
 
 // openRetrying runs open until it succeeds or fails for good. A read races
