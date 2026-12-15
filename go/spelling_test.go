@@ -3,6 +3,7 @@ package cas
 import (
 	"context"
 	"errors"
+	"github.com/openabstractions/abstraction-cas/go/internal/personfolders"
 	"os"
 	"path/filepath"
 	"sync"
@@ -30,7 +31,7 @@ func physicalWrite(t *testing.T, folder, spelling string) {
 			}
 			write := Write
 			if mode == "placement" {
-				p, err := NewPlacement(spelling, t.TempDir())
+				p, err := NewPlacement(spelling, personfolders.TempDir(t))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -47,7 +48,7 @@ func physicalWrite(t *testing.T, folder, spelling string) {
 }
 
 func TestPhysicalPathReplacesHardLinkEntry(t *testing.T) {
-	root := t.TempDir()
+	root := personfolders.TempDir(t)
 	untouched, target := filepath.Join(root, "original"), filepath.Join(root, "entry")
 	if err := os.WriteFile(untouched, []byte("base"), 0o600); err != nil {
 		t.Fatal(err)
@@ -102,7 +103,7 @@ func TestTwoSpellingsOfOneFileLoseNoUpdate(t *testing.T) {
 			if s.skip != "" {
 				t.Skip(s.skip)
 			}
-			p, err := NewPlacement(filepath.Dir(s.a), t.TempDir())
+			p, err := NewPlacement(filepath.Dir(s.a), personfolders.TempDir(t))
 			if err != nil {
 				t.Fatal(err)
 			}
