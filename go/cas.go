@@ -441,6 +441,48 @@ func LockContext(ctx context.Context, path string, shared bool) (func(), error) 
 	return closeOnUnlock(lockAtContextMode(bounded, pl, shared))
 }
 
+// TryLock takes the lock LockContext takes for path when nobody holds it,
+// and waits for nothing. acquired false with a nil error means another
+// holder has it. The caller releases an acquired lock after its operation.
+func TryLock(path string, shared bool) (release func(), acquired bool, err error) {
+	pl, err := beside(path)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, dir := range []string{filepath.Dir(pl.target), filepath.Dir(pl.lock)} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, false, err
+		}
+	}
+	lf := pathLock(pl.lock)
+	for reopened := 0; reopened < maxLockReopens; reopened++ {
+		f, err := lf.open()
+		if err != nil {
+			return nil, false, err
+		}
+		held, err := tryFlockMode(f, shared)
+		if err != nil || !held {
+			//unchecked: the handle holds no lock; closing it releases nothing
+			f.Close()
+			return nil, false, err
+		}
+		named, err := lf.named(f)
+		if err != nil {
+			f.Close()
+			return nil, false, err
+		}
+		if named {
+			release, err := closeOnUnlock(f, nil)
+			return release, true, err
+		}
+		// The lock file was unlinked after it was opened: the lock now lives
+		// in the file the name holds.
+		//unchecked: the handle names an unlinked lock file and is reopened
+		f.Close()
+	}
+	return nil, false, errLockFileMoving
+}
+
 // LockHeld reports whether an exclusive holder holds the lock LockContext takes
 // for path. It tries a shared lock once and waits for nothing. It creates
 // nothing: a folder or lock file that does not exist is a lock nobody holds.

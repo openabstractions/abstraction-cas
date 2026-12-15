@@ -172,6 +172,11 @@ exchange back, the unshared-parent rule and foreign leaves on Linux and
 macOS. `TestHeldWindowsReplaceNeedsOwnNamespace` (`go/held_windows_test.go`)
 covers the namespace rule and a reparse point at the lock.
 
+**A lock attempt that waits for nothing.** The Go library's `TryLock(path,
+shared)` takes the lock `LockContext` takes for path when nobody holds it and
+returns at once otherwise: `acquired` false with no error means another
+holder has it. `TestTryLockWaitsForNothing` (`go/trylock_test.go`) covers it.
+
 ## Conformance
 
 Go meets CAS-L1, CAS-L2 and CAS-L3. The Python and C++ writers name the lock from
