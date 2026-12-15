@@ -138,12 +138,19 @@ jobs:
             exit 1
           fi
           printf 'identity=%s\n' "$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      # A release_candidate ref builds the C++ against identity's nightly head, the tree
+      # its commit names (tools/nightly_workspace.py); every other ref uses the released version.
+      - if: github.ref != 'refs/heads/release_candidate'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           repository: openabstractions/abstraction-identity
           ref: ${{ steps.siblings.outputs.identity }}
           path: abstraction-identity
           persist-credentials: false
+      - name: nightly identity sibling
+        if: github.ref == 'refs/heads/release_candidate'
+        working-directory: abstraction-cas
+        run: python3 tools/nightly_workspace.py --siblings .. abstraction-identity
       - name: build, install and test C++
         run: |
           prefix="$RUNNER_TEMP/cpp-install"
