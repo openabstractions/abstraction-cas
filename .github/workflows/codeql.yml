@@ -6,11 +6,10 @@ name: CodeQL
 # c-cpp and go jobs: "This job attempted to run with improved incremental
 # analysis but it did not complete successfully... This failure has been
 # recorded in the Actions cache" (run 34957815028), and the next run failed
-# the same way instead of recovering. cas has no cross-repo IPC dependency —
-# unlike the service clients on research/ci76/service-codeql.yml, its cpp/
-# builds standalone (see cpp/CMakeLists.txt and .github/workflows/build.yml's
-# own g++ invocation) — so this workflow compiles it directly and checks out
-# no siblings.
+# the same way instead of recovering. cas has no cross-repo IPC dependency;
+# its cpp/ compiles directly against identity's FileID header, checked out at
+# the identity version go/go.mod requires (a release_candidate uses identity's
+# release_candidate head, as scripts/nightly_workspace.py does for Go).
 on:
   push:
     branches: [main, release_candidate]
@@ -45,6 +44,29 @@ jobs:
         with:
           go-version-file: ${{ github.event.repository.name }}/go/go.mod
           cache: false
+      - name: nightly sibling workspace
+        if: matrix.language == 'go'
+        working-directory: ${{ github.event.repository.name }}
+        run: python3 tools/nightly_workspace.py --github go
+      - name: resolve released sibling versions
+        id: siblings
+        if: matrix.language == 'c-cpp'
+        working-directory: ${{ github.event.repository.name }}
+        run: |
+          if [ "$GITHUB_REF" = refs/heads/release_candidate ]; then
+            ref=release_candidate
+          else
+            ref=$(sed -nE 's#^(require)?[[:space:]]*github\.com/openabstractions/abstraction-identity[[:space:]]+(v[0-9][^[:space:]]*).*#\2#p' go/go.mod | head -n 1)
+          fi
+          test -n "$ref" || { echo 'go/go.mod requires no abstraction-identity version'; exit 1; }
+          echo "identity=$ref" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        if: matrix.language == 'c-cpp'
+        with:
+          repository: openabstractions/abstraction-identity
+          ref: ${{ steps.siblings.outputs.identity }}
+          path: abstraction-identity
+          persist-credentials: false
       - uses: github/codeql-action/init@311b4ee155dcdab395044f00946f664bd51ff173 # v4
         with:
           languages: ${{ matrix.language }}
@@ -57,7 +79,7 @@ jobs:
       - name: compile cas for analysis
         if: matrix.language == 'c-cpp'
         working-directory: ${{ github.event.repository.name }}
-        run: g++ -std=c++17 -I cpp/include -c cpp/src/cas.cpp -o "$RUNNER_TEMP/cas.o"
+        run: g++ -std=c++17 -I cpp/include -I ../abstraction-identity/cpp/include -c cpp/src/cas.cpp -o "$RUNNER_TEMP/cas.o"
       - uses: github/codeql-action/analyze@311b4ee155dcdab395044f00946f664bd51ff173 # v4
         with:
           category: /language:${{ matrix.language }}
